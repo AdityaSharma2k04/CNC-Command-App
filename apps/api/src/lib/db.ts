@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import pg from 'pg';
 import { PrismaPg } from '@prisma/adapter-pg';
 import { PrismaClient } from '../generated/prisma/client.js';
+import { isPostgresUrl, sanitizeDatabaseUrl } from './dbUrl.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 // Load apps/api/.env first, then monorepo root .env (../../../../.env), never overriding injected env vars
@@ -17,9 +18,14 @@ export function shouldUseDatabaseSsl(connectionString: string): boolean {
 }
 
 export function createPgPool(connectionString?: string): pg.Pool {
-  const url = connectionString ?? process.env.DATABASE_URL;
+  const url = sanitizeDatabaseUrl(connectionString ?? process.env.DATABASE_URL);
   if (!url) {
     throw new Error('DATABASE_URL is not configured.');
+  }
+  if (!isPostgresUrl(url)) {
+    throw new Error(
+      `INVALID_DATABASE_URL: DATABASE_URL must start with "postgresql://" or "postgres://" (got prefix "${url.slice(0, 18)}").`,
+    );
   }
   const useSsl = shouldUseDatabaseSsl(url);
   return new pg.Pool({

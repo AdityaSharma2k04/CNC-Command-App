@@ -2,11 +2,30 @@ import { config as loadEnv } from 'dotenv';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
+import { isPostgresUrl, sanitizeDatabaseUrl } from './dbUrl.js';
+
+export { sanitizeDatabaseUrl };
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 // Load apps/api/.env first, then monorepo root .env (../../../../.env), never overriding injected env vars
 loadEnv({ path: resolve(__dirname, '../../.env'), override: false });
 loadEnv({ path: resolve(__dirname, '../../../../.env'), override: false });
+
+const SanitizedDatabaseUrlSchema = z.preprocess(
+  (val) => (typeof val === 'string' ? sanitizeDatabaseUrl(val) : val),
+  z
+    .string()
+    .min(1)
+    .refine(
+      isPostgresUrl,
+      'Must start with "postgresql://" or "postgres://".',
+    ),
+);
+
+const OptionalSanitizedDatabaseUrlSchema = z.preprocess(
+  (val) => (typeof val === 'string' ? sanitizeDatabaseUrl(val) : val),
+  z.string().min(1).optional(),
+);
 
 const EnvSchema = z.object({
   PORT: z.coerce.number().int().positive().max(65535).default(4000),
@@ -14,9 +33,9 @@ const EnvSchema = z.object({
     .enum(['development', 'test', 'production'])
     .default('development'),
   PUBLIC_API_URL: z.string().url().default('http://localhost:4000'),
-  DATABASE_URL: z.string().min(1),
-  DIRECT_URL: z.string().optional(),
-  TEST_DATABASE_URL: z.string().optional(),
+  DATABASE_URL: SanitizedDatabaseUrlSchema,
+  DIRECT_URL: OptionalSanitizedDatabaseUrlSchema,
+  TEST_DATABASE_URL: OptionalSanitizedDatabaseUrlSchema,
   DB_SSL: z.enum(['true', 'false']).default('false'),
   JWT_SECRET: z.string().optional(),
   UPLOAD_SIGNING_SECRET: z.string().optional(),
@@ -85,9 +104,9 @@ export function validateEnv(
     PORT: nonEmpty(raw.PORT),
     NODE_ENV: nonEmpty(raw.NODE_ENV),
     PUBLIC_API_URL: nonEmpty(raw.PUBLIC_API_URL),
-    DATABASE_URL: nonEmpty(raw.DATABASE_URL),
-    DIRECT_URL: nonEmpty(raw.DIRECT_URL),
-    TEST_DATABASE_URL: nonEmpty(raw.TEST_DATABASE_URL),
+    DATABASE_URL: raw.DATABASE_URL,
+    DIRECT_URL: raw.DIRECT_URL,
+    TEST_DATABASE_URL: raw.TEST_DATABASE_URL,
     DB_SSL: nonEmpty(raw.DB_SSL),
     JWT_SECRET: nonEmpty(raw.JWT_SECRET),
     UPLOAD_SIGNING_SECRET: nonEmpty(raw.UPLOAD_SIGNING_SECRET),
