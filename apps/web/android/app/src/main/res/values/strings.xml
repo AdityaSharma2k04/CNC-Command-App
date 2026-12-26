@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">CNC Command</string>
+    <string name="title_activity_main">CNC Command</string>
+    <string name="package_name">com.cnccommand.app</string>
+    <string name="custom_url_scheme">com.cnccommand.app</string>
+</resources>

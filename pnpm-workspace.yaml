@@ -1,0 +1,10 @@
+packages:
+  - "packages/*"
+  - "apps/*"
+
+allowBuilds:
+  esbuild: true
+  "@prisma/engines": true
+  prisma: true
+  electron: true
+  electron-winstaller: true

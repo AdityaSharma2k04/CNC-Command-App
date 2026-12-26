@@ -1,0 +1,52 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Build outputs
+dist/
+dist-native/
+build/
+*.tsbuildinfo
+
+# Environment & local secrets
+.env
+.env.*
+!.env.example
+
+# Signing keys & certificates
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.pem
+*.key
+
+# Uploads & generated artifacts
+uploads/
+apps/api/uploads/
+apps/api/src/generated/
+apps/desktop/release/
+apps/desktop/dist/
+*.exe
+*.blockmap
+*.apk
+*.aab
+
+# Mobile / Capacitor native build outputs
+apps/web/android/app/build/
+apps/web/android/.gradle/
+apps/web/android/build/
+
+# Test & coverage outputs
+coverage/
+playwright-report/
+test-results/
+blob-report/
+playwright/.cache/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.log
+.vscode/
+.idea/

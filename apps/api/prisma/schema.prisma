@@ -1,0 +1,638 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ---------------------------------------------------------------------------
+// Enums (24)
+// ---------------------------------------------------------------------------
+
+enum UserRole {
+  admin
+  lead
+  operator
+}
+
+enum UserStatus {
+  active
+  inactive
+}
+
+enum OtpPurpose {
+  register
+  reset_password
+}
+
+enum JobStatus {
+  pending
+  in_progress
+  completed
+  on_hold
+  cancelled
+}
+
+enum Priority {
+  low
+  medium
+  high
+  urgent
+}
+
+enum MachineType {
+  lathe
+  mill
+  router
+  grinder
+  edm
+  laser
+  press_brake
+  other
+}
+
+enum OperationMachineType {
+  lathe
+  mill
+  router
+  grinder
+  edm
+  laser
+  press_brake
+  manual
+  other
+}
+
+enum MachineStatus {
+  running
+  idle
+  maintenance
+  offline
+  setup
+}
+
+enum OperationStatus {
+  pending
+  in_progress
+  completed
+  skipped
+}
+
+enum LogType {
+  production
+  setup
+  downtime
+  inspection
+}
+
+enum ToolCategory {
+  end_mill
+  face_mill
+  drill
+  tap
+  reamer
+  insert
+  boring_bar
+  chamfer
+  thread_mill
+  probe
+  fixture
+  other
+}
+
+enum ToolMaterial {
+  hss
+  carbide
+  cobalt
+  ceramic
+  diamond
+  indexable
+}
+
+enum ToolStatus {
+  available
+  in_use
+  worn
+  broken
+  sharpening
+}
+
+enum ToolTypeStatus {
+  active
+  standby
+  maintenance
+}
+
+enum ToolDirection {
+  left_hand
+  right_hand
+  center
+}
+
+enum FastenerDriveType {
+  hex
+  socket
+  button
+  torx
+}
+
+enum FastenerCategory {
+  fastener
+  misc
+}
+
+enum MaterialForm {
+  bar
+  sheet
+  plate
+  tube
+  block
+  rod
+  wire
+  other
+}
+
+enum MaterialUnit {
+  kg
+  meter
+  piece
+  sheet
+  liter
+}
+
+enum EmployeeStatus {
+  on_site
+  clocked_out
+  absent
+}
+
+enum ShiftStatus {
+  active
+  inactive
+}
+
+enum AttendanceMethod {
+  pin
+  qr
+  supervisor
+}
+
+enum AlertPriority {
+  warning
+  critical
+  info
+}
+
+enum NoteCategory {
+  general
+  certification
+  incident
+  performance_review
+}
+
+// ---------------------------------------------------------------------------
+// Models (24 normalized tables)
+// ---------------------------------------------------------------------------
+
+// 1. User
+model User {
+  id            String     @id @default(cuid())
+  email         String     @unique
+  passwordHash  String
+  displayName   String
+  role          UserRole   @default(operator)
+  status        UserStatus @default(active)
+  emailVerified Boolean    @default(false)
+  employeeId    String?    @unique
+  employee      Employee?  @relation(fields: [employeeId], references: [id], onDelete: SetNull)
+  createdAt     DateTime   @default(now())
+  updatedAt     DateTime   @updatedAt
+
+  refreshTokens  RefreshToken[]
+  personnelNotes PersonnelNote[]
+  handoffNotes   ShiftHandoffNote[]
+}
+
+// 2. RefreshToken
+model RefreshToken {
+  id        String    @id @default(cuid())
+  tokenHash String    @unique
+  familyId  String
+  userId    String
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  expiresAt DateTime
+  revokedAt DateTime?
+  createdAt DateTime  @default(now())
+
+  @@index([familyId])
+  @@index([userId])
+}
+
+// 3. EmailOtp
+model EmailOtp {
+  id         String     @id @default(cuid())
+  email      String
+  codeHash   String
+  purpose    OtpPurpose
+  expiresAt  DateTime
+  consumedAt DateTime?
+  createdAt  DateTime   @default(now())
+
+  @@index([email, purpose])
+}
+
+// 4. Shift
+model Shift {
+  id        String      @id @default(cuid())
+  name      String      @unique
+  startTime String
+  endTime   String
+  status    ShiftStatus @default(active)
+
+  employees         Employee[]
+  shiftAssignments  ShiftAssignment[]
+  jobs              Job[]
+  productionLogs    ProductionLog[]
+  attendanceRecords AttendanceRecord[]
+  handoffNotes      ShiftHandoffNote[]
+}
+
+// 5. Employee
+model Employee {
+  id                String         @id @default(cuid())
+  employeeCode      String         @unique
+  fullName          String
+  jobTitle          String
+  shiftId           String?
+  shift             Shift?         @relation(fields: [shiftId], references: [id], onDelete: SetNull)
+  certification     String?
+  hourlyRate        Float?
+  overtimeRate      Float?
+  status            EmployeeStatus @default(absent)
+  assignedMachineId String?
+  assignedMachine   Machine?       @relation("MachineAssignedOperators", fields: [assignedMachineId], references: [id], onDelete: SetNull)
+  clockInTime       DateTime?
+  photoPath         String?
+  pinHash           String?
+  qrToken           String         @unique @default(cuid())
+
+  user              User?
+  currentOnMachines Machine[]          @relation("MachineCurrentOperator")
+  shiftAssignments  ShiftAssignment[]
+  jobs              Job[]
+  operations        Operation[]
+  productionLogs    ProductionLog[]
+  attendanceRecords AttendanceRecord[]
+  assignedAlerts    AlertMessage[]
+  personnelNotes    PersonnelNote[]
+  handoffNotes      ShiftHandoffNote[]
+}
+
+// 6. ShiftAssignment
+model ShiftAssignment {
+  id         String   @id @default(cuid())
+  shiftId    String
+  shift      Shift    @relation(fields: [shiftId], references: [id], onDelete: Cascade)
+  employeeId String
+  employee   Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  machineId  String?
+  machine    Machine? @relation(fields: [machineId], references: [id], onDelete: SetNull)
+
+  @@unique([shiftId, employeeId])
+}
+
+// 7. Machine
+model Machine {
+  id                String        @id @default(cuid())
+  machineCode       String        @unique
+  name              String
+  displayLabel      String?
+  model             String?
+  type              MachineType
+  status            MachineStatus @default(idle)
+  maxRpm            Int?
+  workArea          String?
+  axes              Int?
+  controller        String?
+  location          String?
+  currentJobId      String?       @unique
+  currentJob        Job?          @relation("MachineCurrentJob", fields: [currentJobId], references: [id], onDelete: SetNull)
+  currentOperatorId String?
+  currentOperator   Employee?     @relation("MachineCurrentOperator", fields: [currentOperatorId], references: [id], onDelete: SetNull)
+  nextMaintenanceAt DateTime?
+  errorCode         String?
+  errorMessage      String?
+  faultAcknowledged Boolean       @default(false)
+
+  jobs              Job[]              @relation("MachineJobs")
+  assignedOperators Employee[]         @relation("MachineAssignedOperators")
+  shiftAssignments  ShiftAssignment[]
+  operations        Operation[]
+  productionLogs    ProductionLog[]
+  galleryImages     GalleryImage[]
+  alerts            AlertMessage[]
+  handoffNotes      ShiftHandoffNote[]
+}
+
+// 8. Part
+model Part {
+  id               String   @id @default(cuid())
+  partNumber       String   @unique
+  name             String
+  drawingNumber    String?
+  revision         String?
+  material         String?
+  cycleTimeMinutes Float?
+  setupTimeMinutes Float?
+  tolerance        String?
+  surfaceFinish    String?
+  category         String?
+  drawingPath      String?
+  galleryPaths     String[] @default([])
+  isSystem         Boolean  @default(false)
+
+  jobs Job[]
+}
+
+// 9. GCodeFile
+model GCodeFile {
+  id         String  @id @default(cuid())
+  fileName   String
+  folder     String  @default("01_Production_Mill")
+  content    String  @db.Text
+  linesCount Int
+  sizeKb     Float
+  isActive   Boolean @default(true)
+
+  jobs Job[]
+
+  @@unique([folder, fileName])
+}
+
+// 10. Job
+model Job {
+  id                 String    @id @default(cuid())
+  jobNumber          String    @unique
+  partId             String
+  part               Part      @relation(fields: [partId], references: [id], onDelete: Restrict)
+  partNumberSnapshot String
+  quantity           Int
+  completedQuantity  Int       @default(0)
+  scrapQuantity      Int       @default(0)
+  machineId          String?
+  machine            Machine?  @relation("MachineJobs", fields: [machineId], references: [id], onDelete: SetNull)
+  operatorId         String?
+  operator           Employee? @relation(fields: [operatorId], references: [id], onDelete: SetNull)
+  shiftId            String?
+  shift              Shift?    @relation(fields: [shiftId], references: [id], onDelete: SetNull)
+  gcodeFileId        String?
+  gcodeFile          GCodeFile? @relation(fields: [gcodeFileId], references: [id], onDelete: SetNull)
+  status             JobStatus @default(pending)
+  priority           Priority  @default(medium)
+  dueDate            DateTime?
+  startDate          DateTime?
+  completedDate      DateTime?
+  customer           String?
+  notes              String?
+  measurementUnit    String    @default("MM")
+  dailyTarget        Int       @default(120)
+  dailyCompleted     Int       @default(0)
+  tags               String[]  @default([])
+  remarks            String?
+  isSystem           Boolean   @default(false)
+
+  currentOnMachine Machine?        @relation("MachineCurrentJob")
+  tooling          JobTooling[]
+  operations       Operation[]
+  productionLogs   ProductionLog[]
+}
+
+// 11. JobTooling
+model JobTooling {
+  id     String  @id @default(cuid())
+  jobId  String
+  job    Job     @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  toolId String
+  tool   Tool    @relation(fields: [toolId], references: [id], onDelete: Restrict)
+  notes  String?
+
+  @@unique([jobId, toolId])
+}
+
+// 12. Operation
+model Operation {
+  id               String               @id @default(cuid())
+  jobId            String
+  job              Job                  @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  sequence         Int
+  name             String
+  description      String?
+  machineType      OperationMachineType
+  machineId        String?
+  machine          Machine?             @relation(fields: [machineId], references: [id], onDelete: SetNull)
+  setupTimeMinutes Float?
+  cycleTimeMinutes Float?
+  status           OperationStatus      @default(pending)
+  operatorId       String?
+  operator         Employee?            @relation(fields: [operatorId], references: [id], onDelete: SetNull)
+  tooling          String?
+
+  productionLogs ProductionLog[]
+
+  @@unique([jobId, sequence])
+}
+
+// 13. ProductionLog
+model ProductionLog {
+  id                String     @id @default(cuid())
+  jobId             String
+  job               Job        @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  jobNumberSnapshot String
+  operatorId        String?
+  operator          Employee?  @relation(fields: [operatorId], references: [id], onDelete: SetNull)
+  machineId         String
+  machine           Machine    @relation(fields: [machineId], references: [id], onDelete: Restrict)
+  shiftId           String
+  shift             Shift      @relation(fields: [shiftId], references: [id], onDelete: Restrict)
+  operationId       String?
+  operation         Operation? @relation(fields: [operationId], references: [id], onDelete: SetNull)
+  shiftDate         String
+  hourBucket        Int
+  goodParts         Int        @default(0)
+  scrapParts        Int        @default(0)
+  scrapReason       String?
+  startTime         DateTime
+  endTime           DateTime?
+  downtimeMinutes   Int        @default(0)
+  downtimeReason    String?
+  logType           LogType    @default(production)
+  notes             String?
+
+  @@unique([machineId, jobId, shiftId, shiftDate, hourBucket, logType])
+  @@index([machineId, shiftDate])
+  @@index([jobId, shiftDate])
+}
+
+// 14. Tool
+model Tool {
+  id                  String       @id @default(cuid())
+  toolCode            String       @unique
+  name                String
+  type                ToolCategory
+  diameter            String?
+  flutes              Int?
+  material            ToolMaterial
+  coating             String?
+  quantity            Int          @default(1)
+  status              ToolStatus   @default(available)
+  location            String?
+  expectedLifeMinutes Int?
+  usedMinutes         Int          @default(0)
+
+  jobTooling JobTooling[]
+}
+
+// 15. ToolType
+model ToolType {
+  id            String         @id @default(cuid())
+  name          String
+  status        ToolTypeStatus @default(active)
+  isoCode       String?
+  qty           Int            @default(0)
+  diameter      String?
+  material      String?
+  lowStockLevel Int            @default(2)
+  inserts       Json           @default("[]")
+  shank         String?
+  direction     ToolDirection?
+  radius        String?
+  icon          String         @default("wrench")
+}
+
+// 16. Fastener
+model Fastener {
+  id             String             @id @default(cuid())
+  typeIdentifier String
+  alloy          String?
+  threadPitch    String?
+  screwLength    String?
+  qty            Int                @default(0)
+  driveType      FastenerDriveType?
+  spares         String[]           @default([])
+  category       FastenerCategory   @default(fastener)
+  lowStockLevel  Int                @default(5)
+}
+
+// 17. Material
+model Material {
+  id              String       @id @default(cuid())
+  materialCode    String       @unique
+  name            String
+  grade           String?
+  form            MaterialForm
+  dimensions      String?
+  quantityInStock Float        @default(0)
+  unit            MaterialUnit
+  reorderLevel    Float        @default(10)
+  location        String?
+  supplier        String?
+  costPerUnit     Float?
+}
+
+// 18. AttendanceRecord
+model AttendanceRecord {
+  id         String           @id @default(cuid())
+  employeeId String
+  employee   Employee         @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  shiftId    String
+  shift      Shift            @relation(fields: [shiftId], references: [id], onDelete: Restrict)
+  shiftDate  String
+  clockIn    DateTime
+  clockOut   DateTime?
+  method     AttendanceMethod
+  notes      String?
+
+  @@index([shiftId, shiftDate])
+  @@index([employeeId, shiftDate])
+}
+
+// 19. GalleryImage
+model GalleryImage {
+  id          String   @id @default(cuid())
+  title       String
+  filePath    String?
+  externalUrl String?
+  resolution  String?
+  machineId   String?
+  machine     Machine? @relation(fields: [machineId], references: [id], onDelete: SetNull)
+  tags        String[] @default([])
+  createdAt   DateTime @default(now())
+}
+
+// 20. AlertMessage
+model AlertMessage {
+  id                   String        @id @default(cuid())
+  title                String
+  body                 String
+  priority             AlertPriority @default(info)
+  machineId            String?
+  machine              Machine?      @relation(fields: [machineId], references: [id], onDelete: SetNull)
+  refId                String?       @unique
+  lastMaintenance      DateTime?
+  isRead               Boolean       @default(false)
+  acknowledged         Boolean       @default(false)
+  dismissed            Boolean       @default(false)
+  assignedTechnicianId String?
+  assignedTechnician   Employee?     @relation(fields: [assignedTechnicianId], references: [id], onDelete: SetNull)
+  createdAt            DateTime      @default(now())
+}
+
+// 21. PersonnelNote
+model PersonnelNote {
+  id         String       @id @default(cuid())
+  employeeId String
+  employee   Employee     @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  category   NoteCategory @default(general)
+  note       String       @db.Text
+  authorId   String
+  author     User         @relation(fields: [authorId], references: [id], onDelete: Restrict)
+  authorName String
+  createdAt  DateTime     @default(now())
+}
+
+// 22. AccessPermission
+model AccessPermission {
+  id         String  @id @default(cuid())
+  featureKey String  @unique
+  label      String
+  admin      Boolean @default(true)
+  lead       Boolean @default(false)
+  operator   Boolean @default(false)
+}
+
+// 23. AppSetting
+model AppSetting {
+  key   String @id
+  value String
+}
+
+// 24. ShiftHandoffNote (Spec v2.2 Section 10 item 6)
+model ShiftHandoffNote {
+  id         String    @id @default(cuid())
+  machineId  String?
+  machine    Machine?  @relation(fields: [machineId], references: [id], onDelete: SetNull)
+  shiftId    String
+  shift      Shift     @relation(fields: [shiftId], references: [id], onDelete: Cascade)
+  shiftDate  String
+  authorId   String
+  author     User      @relation(fields: [authorId], references: [id], onDelete: Restrict)
+  authorName String
+  employeeId String?
+  employee   Employee? @relation(fields: [employeeId], references: [id], onDelete: SetNull)
+  note       String    @db.Text
+  createdAt  DateTime  @default(now())
+
+  @@index([shiftDate, shiftId])
+}

@@ -1,0 +1,431 @@
+# CNC COMMAND — MASTER TECHNICAL SPECIFICATION (v2.1)
+
+## 1. MONOREPO STRUCTURE, SCRIPTS & PACKAGE NAMES
+Use `pnpm` workspaces with a root `.npmrc` containing `node-linker=hoisted` (required so `electron-builder` does not break on pnpm symlinks).
+
+```text
+cnc-command/
+├── .npmrc                        # node-linker=hoisted
+├── pnpm-workspace.yaml
+├── package.json                  # Root scripts (defined below)
+├── tsconfig.base.json            # strict: true
+├── docker-compose.yml            # Postgres 16 mounting docker/init-db.sql
+├── docker/
+│   └── init-db.sql               # CREATE DATABASE cnc_command_test;
+├── .env.example
+├── playwright.config.ts
+├── e2e/                          # Playwright E2E test suites
+├── SPEC.md
+├── packages/
+│   └── shared/                   # Package name: "@cnc/shared" — built with tsup (ESM + .d.ts)
+└── apps/
+    ├── api/                      # Package name: "@cnc/api" — Node 22, Hono, Prisma 7, PostgreSQL
+    ├── web/                      # Package name: "@cnc/web" — Vite, React 19, Tailwind CSS v4, Capacitor
+    └── desktop/                  # Package name: "@cnc/desktop" — Electron + electron-builder
+```
+
+### Required Root `package.json` Scripts
+- `dev`: runs `@cnc/api` and `@cnc/web` concurrently
+- `build`: `pnpm --filter @cnc/shared build && pnpm --filter @cnc/web build && pnpm --filter @cnc/desktop build`
+- `typecheck`: `pnpm --filter @cnc/shared build && pnpm -r typecheck`
+- `test`: `pnpm --filter @cnc/shared test && pnpm --filter @cnc/api test`
+- `test:e2e`: `playwright test`
+- `db:setup`: `pnpm --filter @cnc/api db:migrate && pnpm --filter @cnc/api db:seed`
+- `build:android:sync`: `pnpm --filter @cnc/shared build && pnpm --filter @cnc/web build:native && pnpm --filter @cnc/web cap:sync`
+- `build:win`: `pnpm --filter @cnc/shared build && pnpm --filter @cnc/web build:native && pnpm --filter @cnc/desktop build:win`
+
+### Locked Libraries
+- **`@cnc/shared`**: `zod`, `tsup`, `vitest`, `typescript`
+- **`@cnc/api`**:
+  - Runtime `dependencies`: `hono`, `@hono/node-server`, `@hono/zod-validator`, `@prisma/client` (v7), `@prisma/adapter-pg`, `pg`, `dotenv`, `jose`, `bcryptjs`, `nodemailer`, `@aws-sdk/client-s3`, `@aws-sdk/s3-request-presigner`, `tsx` (kept in runtime dependencies for Render ESM production start)
+  - `devDependencies`: `prisma` (v7), `@types/pg`, `@types/bcryptjs`, `@types/nodemailer`, `vitest`, `typescript`
+- **`@cnc/web`**: `vite`, `react`, `react-dom`, `react-router-dom`, `@tanstack/react-query`, `tailwindcss`, `@tailwindcss/vite`, `lucide-react`, `recharts`, `qrcode`, `@types/qrcode`, `html5-qrcode`, `vite-plugin-pwa`, `@capacitor/core`, `@capacitor/cli`, `@capacitor/android`, `@capacitor/preferences`
+- **`@cnc/desktop`**: `electron`, `electron-builder`, `typescript`
+- **Root `devDependencies`**: `@playwright/test`, `concurrently`
+
+### Shared Package Strategy (`@cnc/shared`)
+- `packages/shared/package.json`: `"type": "module"`, `"main": "./dist/index.js"`, `"types": "./dist/index.d.ts"`, `"exports": { ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js" } }`.
+- Build via `tsup src/index.ts --format esm --dts --clean`.
+- All workspace packages import strictly from `"@cnc/shared"`. Always build `@cnc/shared` before running app typechecks or builds.
+
+### Styling Rule (Tailwind CSS v4)
+- Use `@tailwindcss/vite` in `apps/web/vite.config.ts` and `@import "tailwindcss";` + `@theme { ... }` in `apps/web/src/index.css`. Do NOT create `tailwind.config.js` or `postcss.config.js`.
+
+---
+
+## 2. CRITICAL ENGINEERING, PRISMA 7 & CROSS-PLATFORM RULES
+
+1. **Prisma 7 & Neon PostgreSQL Setup (Mandatory):**
+   - `.env.example` defines:
+     - `DATABASE_URL` (pooled Neon URL in prod, or local `postgresql://postgres:postgres@localhost:5432/cnc_command`)
+     - `DIRECT_URL` (direct unpooled Neon URL for CLI migrations; defaults to `DATABASE_URL` locally)
+     - `TEST_DATABASE_URL` (`postgresql://postgres:postgres@localhost:5432/cnc_command_test`)
+     - `DB_SSL` (`"false"` locally, `"true"` for Neon/cloud Postgres)
+   - `apps/api/prisma.config.ts`: imports `'dotenv/config'`, sets `schema: 'prisma/schema.prisma'`, `migrations: { path: 'prisma/migrations', seed: 'tsx prisma/seed.ts' }`, and `datasource: { url: process.env.DIRECT_URL || process.env.DATABASE_URL }`.
+   - `apps/api/prisma/schema.prisma`: `datasource db { provider = "postgresql" }` **without** `url`, and `generator client { provider = "prisma-client" output = "../src/generated/prisma" }`.
+   - Runtime DB client (`apps/api/src/lib/db.ts`): creates `new pg.Pool({ connectionString: process.env.DATABASE_URL, ssl: shouldUseSsl ? { rejectUnauthorized: false } : undefined })` (where `shouldUseSsl = process.env.DB_SSL === 'true' || /sslmode=require/i.test(url)`) and passes it to `new PrismaPg(pool)` to avoid Prisma 7 `P1010` SSL handshake errors on Neon.
+   - **API Production Start (Render):** `"start": "tsx src/index.ts"` (no broken bundler rewrites of Prisma 7 ESM generated files).
+
+2. **Auth, Security & Email OTP (v1 cuts Google OAuth & unused biometric flags):**
+   - **Bearer JWT + Refresh Token Rotation:** Access JWT (15m) + opaque DB-stored Refresh Token (30d, SHA-256 hashed, grouped by `familyId`). `POST /api/auth/refresh` rotates the token; reuse of any already-revoked token revokes the entire `familyId` immediately.
+   - **Token Storage Adapter:** `@capacitor/preferences` on native Android; `localStorage` on Web/Electron.
+   - **Rate Limiting & Lockout:** In-memory sliding-window limiter on `POST /api/auth/login`, `POST /api/auth/verify-otp`, `POST /api/auth/forgot-password`, and `POST /api/attendance/clock`. Max **5 failed attempts per 15 minutes** per `IP + identifier` → `429 Too Many Requests` with `{ error, retryAfterSeconds }`.
+   - **EmailProvider (`nodemailer` SMTP + Dev Console):**
+     - When `SMTP_HOST` is configured (Brevo free SMTP, Gmail App Password, etc.), sends OTP emails via `nodemailer`.
+     - When `SMTP_HOST` is unset (local dev), logs the 6-digit OTP to stdout AND returns `devOtpHint` ONLY when `NODE_ENV === 'development'`.
+     - Additionally, Admins can create user accounts directly inside `/settings` (`POST /api/settings/users`, `emailVerified: true`) so factories do not depend on email delivery in v1.
+
+3. **SSE Over Bearer Auth With Safe Reconnect (Zero JWTs in URLs):**
+   - `POST /api/events/ticket` (requires Bearer JWT) generates a 32-byte opaque single-use ticket (30s TTL) stored in memory.
+   - Client connects via `new EventSource(\`\${apiUrl}/api/events?ticket=\${ticket}\`)`. Server consumes and deletes the ticket immediately on connect.
+   - **Mandatory Client Reconnect Lifecycle:** Native `EventSource` must NOT retry a consumed ticket. On `es.onerror`:
+     1. Immediately call `es.close()`.
+     2. Set connection status to `'reconnecting'` (amber header dot).
+     3. Wait with exponential backoff (`1s → 2s → 4s → 8s → max 30s`).
+     4. Call `POST /api/events/ticket` (refreshing the access JWT first if needed) to obtain a **fresh** ticket.
+     5. Open a brand-new `EventSource` and set status back to `'connected'` (green dot) on `onopen`.
+
+4. **Authenticated Image Delivery (`<img src>` Compatible):**
+   - `StorageProvider` interface exposes `save(buffer, key, mimeType)`, `getSignedReadUrl(key, ttlSeconds = 300)`, and `delete(key)`.
+   - `STORAGE_DRIVER=local`: saves under `./uploads` and returns an HMAC-SHA256 signed URL (`\${apiBaseUrl}/api/uploads/signed/\${encodeURIComponent(key)}?exp=\${exp}&sig=\${sig}`), verified by `GET /api/uploads/signed/:key` without requiring a Bearer header on the `<img>` tag.
+   - `STORAGE_DRIVER=s3`: saves via `@aws-sdk/client-s3` (Cloudflare R2 / Supabase S3 / AWS S3 — required on Render free tier because local disk is ephemeral) and returns a 5-minute presigned GET URL via `@aws-sdk/s3-request-presigner`.
+   - All API responses containing `drawingPath`, `photoPath`, or `filePath` include a resolved `resolvedUrl` (signed URL or external URL) ready for `<img src>`.
+
+5. **Web vs Native Build Split, Routing, PWA & LAN Networking:**
+   - **Web Build (`pnpm --filter @cnc/web build`):**
+     - `base: '/'` in `vite.config.ts` (so nested routes like `/jobs/123` never break on refresh).
+     - `BrowserRouter` + `vite-plugin-pwa` enabled.
+     - Include `apps/web/vercel.json`: `{ "rewrites": [{ "source": "/(.*)", "destination": "/index.html" }] }`.
+   - **Native Build (`pnpm --filter @cnc/web build:native`, sets `BUILD_TARGET=native`):**
+     - `base: './'` in `vite.config.ts`.
+     - `HashRouter` (selected whenever `Capacitor.isNativePlatform()` or `window.location.protocol === 'file:'`).
+     - `vite-plugin-pwa` plugin disabled at build time AND runtime SW registration explicitly skipped inside Capacitor and Electron.
+   - **Dynamic Server URL:** `apiClient.ts` resolves base URL: saved `serverUrl` preference (editable on Login screen) → `import.meta.env.VITE_API_URL` → `http://localhost:4000`.
+   - **CORS:** Allow configured web origins, `http://localhost:*`, `https://localhost`, `capacitor://localhost`, and `null` (Electron `file://`), with `Authorization` and `Content-Type` headers.
+   - **Camera over LAN HTTP Constraint:** Browsers block `navigator.mediaDevices.getUserMedia` on insecure HTTP origins (`[http://192.168.](http://192.168.)x.x`). The QR camera scanner works in the Android APK, Windows Electron `.exe`, `localhost`, and HTTPS web deployments. On insecure LAN HTTP browsers (`!window.isSecureContext`), the QR tab MUST render a clear terminal notice and automatically offer USB/Bluetooth scanner / manual QR token input + Operator PIN Pad instead of crashing.
+
+6. **Factory Timezone, Transactions & Code Quality:**
+   - Default factory timezone: `Asia/Kolkata` (configurable via `AppSetting`).
+   - All multi-table mutations run inside `prisma.$transaction(...)`.
+   - Strict TypeScript (`"strict": true`, zero `any`, zero `@ts-ignore`, zero `window.alert`/`window.confirm`).
+
+---
+
+## 3. DESIGN SYSTEM (DARK WORKSHOP TERMINAL)
+
+Configure inside `apps/web/src/index.css` via Tailwind v4 `@theme`:
+- `--color-bg: #151515` (page background — HSL `0 0% 8.2%`)
+- `--color-card: #1C1C1C` (panels, cards, modals — HSL `0 0% 11%`)
+- `--color-surface: #292929` (filled inputs, secondary surfaces — HSL `0 0% 16%`)
+- `--color-border: #333333` (1px panel borders — HSL `0 0% 20%`)
+- `--color-fg: #FFFFFF` (primary text)
+- `--color-muted: #A1A1A1` (labels, secondary text — HSL `0 0% 63%`)
+- `--color-accent: #FF6600` (primary action, active nav — HSL `25 100% 50%`)
+- `--color-danger: #DC2626` (destructive actions — HSL `0 72% 51%`)
+- Status accents: Running `#34D399`, Efficiency `#22D3EE`, Fault/Low Stock `#F87171`, Idle `#A1A1A1`, Orange pill `bg-[#FF6600]/10 border border-[#FF6600]/30 text-[#FF6600]`.
+- Font stack everywhere: `ui-monospace, "JetBrains Mono", "SF Mono", Menlo, Monaco, Consolas, monospace`.
+- Micro-labels: `10px–11px`, `uppercase`, `tracking-[0.18em]`, `text-[#A1A1A1]`. Headings: `24px–28px`, bold.
+- `<TerminalPanel>` component: `#1C1C1C` background, `1px solid #333333`, optional `#FF6600`/40 L-shaped corner brackets.
+- Layout: Fixed `56px` header (mobile menu toggle + `CNC COMMAND` brand + SSE dot left; live IST clock + active shift pill center; Quick PIN Switch / Bell `/messages` with unread count / Settings `/settings` / working User Profile menu right); `224px` sidebar (overlay drawer `< 768px`, `44px × 44px` min touch targets on mobile, `overflow-x-auto` around all tables).
+- Sidebar Navigation (exact 3 groups; hide routes the user lacks permission to view):
+  - **OPERATIONS:** Dashboard `/`, Machine Management `/machines`, Job Management `/jobs`, Timeline View `/timeline`
+  - **TOOLING & RESOURCES:** G-Codes `/g-codes`, Inventory `/inventory`, Attendance `/attendance`, Picture Gallery `/gallery`
+  - **ANALYTICS & LOGS:** Job History `/job-history`, Production Log `/production-log`, Reports `/reports`
+
+---
+
+## 4. DATABASE SCHEMA (23 NORMALIZED TABLES)
+
+### Enums
+`UserRole (admin|lead|operator)`, `UserStatus (active|inactive)`, `OtpPurpose (register|reset_password)`, `JobStatus (pending|in_progress|completed|on_hold|cancelled)`, `Priority (low|medium|high|urgent)`, `MachineType (lathe|mill|router|grinder|edm|laser|press_brake|other)`, `OperationMachineType (lathe|mill|router|grinder|edm|laser|press_brake|manual|other)`, `MachineStatus (running|idle|maintenance|offline|setup)`, `OperationStatus (pending|in_progress|completed|skipped)`, `LogType (production|setup|downtime|inspection)`, `ToolCategory (end_mill|face_mill|drill|tap|reamer|insert|boring_bar|chamfer|thread_mill|probe|fixture|other)`, `ToolMaterial (hss|carbide|cobalt|ceramic|diamond|indexable)`, `ToolStatus (available|in_use|worn|broken|sharpening)`, `ToolTypeStatus (active|standby|maintenance)`, `ToolDirection (left_hand|right_hand|center)`, `FastenerDriveType (hex|socket|button|torx)`, `FastenerCategory (fastener|misc)`, `MaterialForm (bar|sheet|plate|tube|block|rod|wire|other)`, `MaterialUnit (kg|meter|piece|sheet|liter)`, `EmployeeStatus (on_site|clocked_out|absent)`, `ShiftStatus (active|inactive)`, `AttendanceMethod (pin|qr|supervisor)`, `AlertPriority (warning|critical|info)`, `NoteCategory (general|certification|incident|performance_review)`.
+
+### Circular Foreign Key Rules (Named Prisma Relations)
+- `Machine` ↔ `Job`:
+  - `Job.machine`: `@relation("MachineJobs", fields: [machineId], references: [id], onDelete: SetNull)`
+  - `Machine.currentJob`: `@relation("MachineCurrentJob", fields: [currentJobId], references: [id], onDelete: SetNull)` with `currentJobId String? @unique`
+- `Machine` ↔ `Employee`:
+  - `Employee.assignedMachine`: `@relation("MachineAssignedOperators", fields: [assignedMachineId], references: [id], onDelete: SetNull)`
+  - `Machine.currentOperator`: `@relation("MachineCurrentOperator", fields: [currentOperatorId], references: [id], onDelete: SetNull)`
+
+### All 23 Models
+1. `User`: `id`, `email` (unique), `passwordHash`, `displayName`, `role` (`UserRole`, default `operator`), `status` (`UserStatus`, default `active`), `emailVerified` (bool), `employeeId` (unique nullable FK → `Employee`), `createdAt`, `updatedAt`.
+2. `RefreshToken`: `id`, `tokenHash` (unique), `familyId`, `userId` (FK → `User`, cascade), `expiresAt`, `revokedAt`, `createdAt`.
+3. `EmailOtp`: `id`, `email`, `codeHash`, `purpose` (`OtpPurpose`), `expiresAt`, `consumedAt`, `createdAt`.
+4. `Shift`: `id`, `name` (unique), `startTime` (`"HH:MM"`), `endTime` (`"HH:MM"`), `status` (`ShiftStatus`, default `active`).
+5. `Employee`: `id`, `employeeCode` (unique), `fullName`, `jobTitle`, `shiftId` (nullable FK → `Shift`), `certification`, `hourlyRate` (Float?), `overtimeRate` (Float?), `status` (`EmployeeStatus`, default `absent`), `assignedMachineId` (nullable FK → `Machine`), `clockInTime` (DateTime?), `photoPath` (String?), `pinHash` (String?), `qrToken` (unique default cuid).
+6. `ShiftAssignment`: `id`, `shiftId` (FK → `Shift`, cascade), `employeeId` (FK → `Employee`, cascade), `machineId` (nullable FK → `Machine`), `@@unique([shiftId, employeeId])`.
+7. `Machine`: `id`, `machineCode` (unique), `name`, `displayLabel`, `model`, `type` (`MachineType`), `status` (`MachineStatus`, default `idle`), `maxRpm` (Int?), `workArea`, `axes` (Int?), `controller`, `location`, `currentJobId` (unique nullable FK → `Job`), `currentOperatorId` (nullable FK → `Employee`), `nextMaintenanceAt` (DateTime?), `errorCode`, `errorMessage`, `faultAcknowledged` (bool default false).
+8. `Part`: `id`, `partNumber` (unique), `name`, `drawingNumber`, `revision`, `material`, `cycleTimeMinutes` (Float?), `setupTimeMinutes` (Float?), `tolerance`, `surfaceFinish`, `category`, `drawingPath`, `galleryPaths` (String[] default `[]`).
+9. `GCodeFile`: `id`, `fileName`, `folder` (default `"01_Production_Mill"`), `content` (Text), `linesCount` (Int), `sizeKb` (Float), `isActive` (bool default true), `@@unique([folder, fileName])`.
+10. `Job`: `id`, `jobNumber` (unique), `partId` (FK → `Part`), `partNumberSnapshot`, `quantity` (Int), `completedQuantity` (Int default 0), `scrapQuantity` (Int default 0), `machineId` (nullable FK → `Machine`), `operatorId` (nullable FK → `Employee`), `shiftId` (nullable FK → `Shift`), `gcodeFileId` (nullable FK → `GCodeFile`), `status` (`JobStatus`, default `pending`), `priority` (`Priority`, default `medium`), `dueDate`, `startDate`, `completedDate`, `customer`, `notes`, `measurementUnit` (default `"MM"`), `dailyTarget` (Int default 120), `dailyCompleted` (Int default 0), `tags` (String[] default `[]`), `remarks`.
+11. `JobTooling`: `id`, `jobId` (FK → `Job`, cascade), `toolId` (FK → `Tool`), `notes`, `@@unique([jobId, toolId])`.
+12. `Operation`: `id`, `jobId` (FK → `Job`, cascade), `sequence` (Int), `name`, `description`, `machineType` (`OperationMachineType`), `machineId` (nullable FK → `Machine`), `setupTimeMinutes` (Float?), `cycleTimeMinutes` (Float?), `status` (`OperationStatus`, default `pending`), `operatorId` (nullable FK → `Employee`), `tooling`.
+13. `ProductionLog`: `id`, `jobId` (FK → `Job`, cascade), `jobNumberSnapshot`, `operatorId` (nullable FK → `Employee`), `machineId` (FK → `Machine`), `shiftId` (**NON-NULL** FK → `Shift`), `operationId` (nullable FK → `Operation`), `shiftDate` (**NON-NULL** String `"YYYY-MM-DD"` in factory timezone — date the shift started), `hourBucket` (**NON-NULL** Int `0..7` corresponding to `H1..H8`), `goodParts` (Int default 0), `scrapParts` (Int default 0), `scrapReason`, `startTime` (DateTime), `endTime` (DateTime?), `downtimeMinutes` (Int default 0), `downtimeReason`, `logType` (`LogType`, default `production`), `notes`.
+    - **Non-Nullable Compound Unique Key:** `@@unique([machineId, jobId, shiftId, shiftDate, hourBucket, logType])`.
+    - Indexes: `@@index([machineId, shiftDate])`, `@@index([jobId, shiftDate])`.
+14. `Tool`: `id`, `toolCode` (unique), `name`, `type` (`ToolCategory`), `diameter`, `flutes` (Int?), `material` (`ToolMaterial`), `coating`, `quantity` (Int default 1), `status` (`ToolStatus`, default `available`), `location`, `expectedLifeMinutes` (Int?), `usedMinutes` (Int default 0).
+15. `ToolType`: `id`, `name`, `status` (`ToolTypeStatus`, default `active`), `isoCode`, `qty` (Int default 0), `diameter`, `material`, `lowStockLevel` (Int default 2), `inserts` (Json `{code, shape}[]`), `shank`, `direction` (`ToolDirection`?), `radius`, `icon` (default `"wrench"`).
+16. `Fastener`: `id`, `typeIdentifier`, `alloy`, `threadPitch`, `screwLength`, `qty` (Int default 0), `driveType` (`FastenerDriveType`?), `spares` (String[] default `[]`), `category` (`FastenerCategory`, default `fastener`), `lowStockLevel` (Int default 5).
+17. `Material`: `id`, `materialCode` (unique), `name`, `grade`, `form` (`MaterialForm`), `dimensions`, `quantityInStock` (Float default 0), `unit` (`MaterialUnit`), `reorderLevel` (Float default 10), `location`, `supplier`, `costPerUnit` (Float?).
+18. `AttendanceRecord`: `id`, `employeeId` (FK → `Employee`), `shiftId` (FK → `Shift`), `shiftDate` (String `"YYYY-MM-DD"` in factory TZ), `clockIn` (DateTime), `clockOut` (DateTime?), `method` (`AttendanceMethod`), `notes`. Indexes: `@@index([shiftId, shiftDate])`, `@@index([employeeId, shiftDate])`.
+19. `GalleryImage`: `id`, `title`, `filePath`, `externalUrl`, `resolution`, `machineId` (nullable FK → `Machine`), `tags` (String[] default `[]`).
+20. `AlertMessage`: `id`, `title`, `body`, `priority` (`AlertPriority`, default `info`), `machineId` (nullable FK → `Machine`), `refId` (String?), `lastMaintenance` (DateTime?), `isRead` (bool default false), `acknowledged` (bool default false), `dismissed` (bool default false), `assignedTechnicianId` (nullable FK → `Employee`).
+21. `PersonnelNote`: `id`, `employeeId` (FK → `Employee`, cascade), `category` (`NoteCategory`, default `general`), `note` (Text), `authorId` (FK → `User`), `authorName`.
+22. `AccessPermission`: `id`, `featureKey` (unique), `label`, `admin` (bool default true), `lead` (bool default false), `operator` (bool default false).
+23. `AppSetting`: `key` (PK), `value`.
+
+---
+
+## 5. BUSINESS LOGIC, OVERNIGHT SHIFT MATH & FORMULAS (`@cnc/shared`)
+
+1. **Quality Yield % (Dashboard & Timeline header):**
+   `total = good + scrap; total === 0 ? 100.0 : round1((good / total) * 100)`.
+2. **Target Attainment % (Reports & Analytics, `logType === 'production'`):**
+   `effectiveDailyTarget = job.dailyTarget > 0 ? job.dailyTarget : 120`
+   `shiftTarget = Math.max(1, Math.round(effectiveDailyTarget / Math.max(1, activeShiftsCount)))` (equals `60` for 2 active shifts with default `120`).
+   `shiftEfficiency = Math.min(999, Math.round((produced / shiftTarget) * 100))`
+   `machineEfficiency = sumTarget > 0 ? Math.round((sumProduced / sumTarget) * 1000) / 10 : 0`.
+3. **OEE % (Reports & Dashboard):**
+   `Availability = clamp01((plannedShiftMinutes - downtimeMinutes) / plannedShiftMinutes)` (default `480`)
+   `Performance = operatingMinutes > 0 ? clamp01((idealCycleTimeMin * totalParts) / operatingMinutes) : 0`
+   `Quality = totalParts > 0 ? goodParts / totalParts : 1`
+   `OEE = round1(Availability * Performance * Quality * 100)`.
+4. **Job Wizard Estimated Efficiency:**
+   `totalHours = setupHours + (quantity * cycleTimeMinutes) / 60`
+   `estEfficiency = totalHours > 0 ? round1(((totalHours - setupHours) / totalHours) * 100) : 0`.
+5. **Overnight Shift Window, Early Clock-In Grace & H1–H8 Bucketing (`Asia/Kolkata`):**
+   - Convert timestamp `ts` to factory timezone (`localDate`, `localMinutes = localHour * 60 + localMin`).
+   - For a shift with `startMinutes` and `endMinutes`:
+     - **Standard shift (`endMinutes > startMinutes`, e.g. `06:00–14:00`):** valid clock-in window is `[startMinutes - 30, endMinutes + 30]` on `localDate`.
+     - **Overnight shift (`endMinutes < startMinutes`, e.g. `22:00–06:00`):**
+       - If `localMinutes >= startMinutes - 30` (e.g. `21:30–23:59`, covering early clock-ins like `21:50`!), `shiftDate = localDate` (today).
+       - Else if `localMinutes <= endMinutes + 30` (e.g. `00:00–06:30`, covering `02:15`), `shiftDate = previousDate(localDate)`.
+       - Else outside this shift's window (reject or match active shift).
+   - **Timeline `hourBucket` validation:**
+     - During pre-shift 30-min grace for clock-in, attendance binds cleanly to `shiftDate` without breaking.
+     - For `ProductionLog`, `hourBucket = (localHour - startHour + 24) % 24`. **Strictly enforce `0 <= hourBucket <= 7`**; any log timestamp producing `hourBucket > 7` MUST be rejected with HTTP `400 Bad Request` (`INVALID_SHIFT_HOUR_BUCKET`).
+6. **Cascading Job State Machine & Operator Ownership Check:**
+   - **Ownership Check:** If caller lacks `job_scheduler` (e.g. an `operator`), `POST /api/jobs/:id/(start|pause|resume|complete)` verifies the caller's linked `employeeId` matches `job.operatorId`, `machine.currentOperatorId`, or `employee.assignedMachineId === job.machineId`; otherwise returns `403 Forbidden`.
+   - **`POST /api/jobs/:id/start`:** Inside `prisma.$transaction`: checks if `job.machineId` has another `in_progress` job → returns `409 Conflict` unless `{ forcePauseExisting: true }` (which sets existing job `on_hold`). Updates `Job.status = 'in_progress'`, `startDate = now` (if null), `Machine.status = 'running'`, `currentJobId = job.id`, `currentOperatorId = job.operatorId`. Emits SSE.
+   - **`POST /api/jobs/:id/pause` / `resume` / `complete`:** Syncs `Machine.status` (`idle` / `running` / `idle` + clears `currentJobId = null`, `currentOperatorId = null` on complete).
+7. **Timeline Mode Mapping & Row Save Sync:**
+   - Timeline Mode → `LogType` mapping:
+     - `PRODUCTION` → `logType: 'production'`
+     - `SETUP LOGGING` → `logType: 'setup'`
+     - `STANDBY` → `logType: 'downtime'`
+   - Setup Toggle flips `Machine.status` between `'setup'` and `'idle'` and broadcasts SSE.
+   - `POST /api/timeline/save-row` validates `hourBucket` (`0..7`), upserts `ProductionLog` by `(machineId, jobId, shiftId, shiftDate, hourBucket, logType)` inside a transaction, then recalculates and updates `Job.completedQuantity`, `Job.scrapQuantity`, and `Job.dailyCompleted` from aggregated `ProductionLog` rows.
+8. **Attendance State Transitions (Shared Shop-Floor Kiosk Model):**
+   - Clock-in/out runs inside an **authenticated session** with `operator_pin_access` (e.g. a floor tablet logged into an operator/kiosk account); any employee clocks in/out using their `employeeCode` + `PIN` (bcrypt verified) or `qrToken` (Employees 2–4 do not need separate login accounts).
+   - **Clock-In:** Rejects with `409 Conflict` if employee already has an open `AttendanceRecord` (`clockOut: null`). Inside transaction: creates `AttendanceRecord` (`employeeId`, `shiftId`, `shiftDate`, `clockIn: now`, `method`) AND updates `Employee.status = 'on_site'`, `clockInTime = now`.
+   - **Clock-Out:** Finds newest open record (`clockOut: null`) for that employee (returns `404` if none), stamps `clockOut = now`, AND updates `Employee.status = 'clocked_out'`.
+9. **Unified Alerts:**
+   - Maintenance: any machine with `nextMaintenanceAt <= now + 24h` (including overdue).
+   - Low Stock: `ToolType (qty <= lowStockLevel)`, `Fastener (qty <= lowStockLevel)`, AND `Material (quantityInStock <= reorderLevel)`.
+   - Machine Fault: setting `Machine.errorCode` auto-upserts a `critical` `AlertMessage` keyed by `refId = "fault:<machineId>:<errorCode>"`.
+
+---
+
+## 6. 32-ROW RBAC PERMISSION MATRIX (31 ORIGINAL + PICTURE GALLERY)
+
+`Admin` is ALWAYS `true` (locked in UI + API). `GET /api/jobs` and `GET /api/jobs/:id` MUST embed resolved `tooling` availability (`{ toolId, toolCode, name, detail, status, available }`) so operators never need `inventory` permission to view job tooling dots.
+
+| # | `featureKey` | Label | A / L / O | Backend Endpoints Gated | UI Element Gated |
+|---|---|---|---|---|---|
+| 1 | `dashboard` | Dashboard | ✔ / ✔ / ✔ | `GET /api/dashboard` | Sidebar + `/` route |
+| 2 | `machine_monitor` | Machine Monitor | ✔ / ✔ / ✔ | `GET /api/machines`, `GET /api/jobs`, `GET /api/jobs/:id`, `POST /api/jobs/:id/(start\|pause\|resume\|complete)` (ownership-checked for Operator) | `/machines` read, `/jobs` read + run controls |
+| 3 | `job_scheduler` | Job Scheduler | ✔ / ✔ / ✘ | `PATCH /api/jobs/:id`, `DELETE /api/jobs/:id` | Edit/Delete Job buttons |
+| 4 | `inventory` | Inventory | ✔ / ✔ / ✘ | `GET /api/inventory/*` | Sidebar + `/inventory` route |
+| 5 | `attendance` | Attendance | ✔ / ✔ / ✔ | `GET /api/attendance/summary`, `GET /api/attendance/history` | Sidebar + `/attendance` route |
+| 6 | `system_settings` | System Settings | ✔ / ✘ / ✘ | `GET/PUT /api/settings/*`, `POST /api/settings/users` | Header Gear + `/settings` route |
+| 7 | `g_code` | G-Code | ✔ / ✔ / ✘ | `GET/POST/PUT/DELETE /api/gcodes/*` | Sidebar + `/g-codes` route |
+| 8 | `production_log` | Production Log | ✔ / ✔ / ✔ | `GET /api/production-logs/*` | Sidebar + `/production-log` route |
+| 9 | `machine_management` | Machine Management | ✔ / ✔ / ✘ | `POST/PATCH/DELETE /api/machines/*` | Add/Edit/Delete Machine & fault clear |
+| 10 | `fleet_overview` | Fleet Overview | ✔ / ✔ / ✘ | `GET /api/machines/fleet-summary` | Fleet summary KPI strip on `/machines` |
+| 11 | `job_history` | Job History | ✔ / ✔ / ✔ | `GET /api/jobs/history`, `PATCH /api/jobs/:id/remarks` | Sidebar + `/job-history` route |
+| 12 | `new_job_creation` | New Job Creation | ✔ / ✔ / ✘ | `POST /api/jobs` | `+ NEW JOB` button & wizard create |
+| 13 | `staff_management` | Staff Management | ✔ / ✔ / ✘ | `PATCH/DELETE /api/attendance/employees/:id`, supervisor clock override | Edit/Delete Employee & Supervisor tab |
+| 14 | `add_new_employee` | Add New Employee | ✔ / ✔ / ✘ | `POST /api/attendance/employees` | `+ Add Employee` button |
+| 15 | `notification_alerts` | Notification Alerts | ✔ / ✔ / ✔ | `GET/PATCH /api/messages/alerts/*` | Header Bell + `/messages` alerts tab |
+| 16 | `edit_shift_configuration` | Edit Shift Configuration | ✔ / ✔ / ✘ | `POST/PATCH/DELETE /api/attendance/shifts/*` | Shift Config & Assign Operator dialog |
+| 17 | `inventory_management` | Inventory Management | ✔ / ✔ / ✘ | `POST/PATCH/DELETE /api/inventory/materials/*` | Materials CRUD & quick restock |
+| 18 | `add_new_tool_type` | Add New Tool Type | ✔ / ✔ / ✘ | `POST/PATCH/DELETE /api/inventory/tool-types/*` | Tool Types CRUD |
+| 19 | `fastener_management` | Fastener Management | ✔ / ✔ / ✘ | `POST/PATCH/DELETE /api/inventory/fasteners/*` | Fasteners & Misc CRUD |
+| 20 | `personnel_note` | Personnel Note | ✔ / ✔ / ✘ | `GET/POST/DELETE /api/messages/notes/*` | Personnel Notes tab in `/messages` |
+| 21 | `tooling_management` | Tooling Management | ✔ / ✔ / ✘ | `POST/PATCH/DELETE /api/inventory/tools/*` | Tool Crib CRUD |
+| 22 | `monthly_operational_report` | Monthly Operational Report | ✔ / ✔ / ✔ | `GET /api/reports/monthly` | Sidebar + `/reports` route |
+| 23 | `shift_comparative_analysis` | Shift Comparative Analysis | ✔ / ✘ / ✘ | `GET /api/reports/shift-comparison` | Shift Comparison chart in `/reports` |
+| 24 | `technical_drawing_viewer` | Technical Drawing Viewer | ✔ / ✔ / ✔ | `GET /api/parts/:id/drawing` (returns signed URL) | Drawing viewer & fullscreen zoom |
+| 25 | `g_code_program_attachment` | G-Code Program Attachment | ✔ / ✔ / ✘ | `POST /api/jobs/:id/attach-gcode` | Section 6 in Job Wizard |
+| 26 | `biometric_facial_auth` | QR & Kiosk Auth Admin | ✔ / ✘ / ✘ | `POST /api/attendance/employees/:id/reset-pin`, `/qr-regenerate` | Reset PIN / Regenerate QR Badge |
+| 27 | `kinetic_production_timeline` | Kinetic Production Timeline | ✔ / ✔ / ✔ | `GET /api/timeline`, `POST /api/timeline/save-row`, `POST /api/machines/:id/setup-toggle` | Sidebar + `/timeline` route |
+| 28 | `shift_handoff_log` | Shift Handoff Log | ✔ / ✔ / ✔ | `POST /api/production-logs/handoff-note` | Operator Notes composer in `/production-log` |
+| 29 | `employee_access_directory` | Employee Access / Staff Directory | ✔ / ✔ / ✘ | `GET /api/attendance/employees` (full records w/ pay rates) | Employee Directory tab in `/attendance` |
+| 30 | `operator_pin_access` | Operator PIN & Credential Access | ✔ / ✔ / ✔ | `GET /api/attendance/roster` (minimal: `id, employeeCode, fullName, shiftId, status`), `POST /api/attendance/clock` (`pin`\|`qr`) | PIN Pad & QR Scanner check-in station |
+| 31 | `employee_shift_role_permissions` | Employee Shift & Role Permissions | ✔ / ✘ / ✘ | `PATCH /api/settings/users/:id/role` | User Role & Shift assignment panel in `/settings` |
+| 32 | `picture_gallery` | Picture Gallery | ✔ / ✔ / ✔ | `GET/POST /api/gallery` (delete requires `machine_management`) | Sidebar + `/gallery` route |
+
+---
+
+## 7. ALL 13 SCREENS & EXACT FEATURES
+
+1. **Auth (`/login`, `/register`, `/verify-otp`, `/forgot-password`)**: Email+password login, Register (Name, Email, Password, Shift, Safety Cert, optional PIN → Email OTP), Forgot/Reset Password via OTP, collapsible **Server URL** drawer, dev-only Quick Demo Account buttons.
+2. **Dashboard (`/`)**: Maintenance & critical fault orange `SYSTEM ALERT` banner, 5 KPI tiles (Output Good/Scrap, Quality Yield `#22D3EE`, Target Attainment, Live OEE, Running/Total Machines), Machine Fleet cards with active part name, progress bar, and Recharts 8-bar hourly sparkline.
+3. **Machine Management (`/machines`)**: Status filters, search, `+ ADD MACHINE`, specs card, status selector, fault acknowledge/clear, Edit & Delete modals.
+4. **Job Management (`/jobs`)**: Master-detail queue (`All|Active|Pending|On Hold|Completed`, search by part/job/customer) + Focus Panel (`START OPERATION` above `PAUSE`/`RESUME`, `COMPLETE`, `EDIT`, Part Specs + Drawing upload/viewer via signed URL, embedded Tooling availability dots, linked G-Code jump) + Full-screen single-scroll **6-Section Job Wizard** (Header Status in edit mode; 1: Job ID + Part combobox + Customer/Priority/Due; 2: Base Material + Target Qty + Daily Target + Tolerance; 3: MM/IN + Machine + Lead Operator; 4: Tooling picker + removable cards; 5: Setup Hrs + Cycle Min + Shift selector + live Est. Efficiency + Total Duration bar; 6: G-Code drag-drop/library + `SYNTAX VERIFIED` badge).
+5. **Timeline View (`/timeline`)**: Date picker, Shift selector (dynamically sets `H1..H8` hour headers from shift start), Mode buttons (`PRODUCTION|SETUP LOGGING|STANDBY`), machine setup toggle, editable `H1..H8` cells (with scrap/downtime sub-popover), per-row `SAVE`.
+6. **G-Codes (`/g-codes`) + 2D Toolpath Canvas**: Folder tree + search + upload (`.nc/.gcode/.ncf/.tap/.txt`, max 2MB), multi-tab editor with view syntax highlighting (`G` cyan, `M/F/O` orange, `%` muted) & edit synced line numbers + `Ctrl+S`, plus **HTML5 Canvas 2D Toolpath Previewer** (`G00` dashed orange, `G01` solid cyan, `G02`/`G03` solid emerald, `G90`/`G91`, pan/zoom/reset, play scrubber, click-line highlight, bounding box & path length stats).
+7. **Inventory (`/inventory`)**: Unified Critical Alerts panel (ToolTypes + Fasteners/Misc + Materials) with 1-click Restock + 4 tabs with exact columns:
+   - Tooling: `Tool Type | Diameter | Material | Qty | Status` (+ insert shape chips & Tool Crib sub-view)
+   - Fasteners: `Type Identifier | Alloy | Pitch | Length | Qty | Status`
+   - Miscellaneous: `Item | Spares | Qty | Status`
+   - Materials: `Code | Material | Grade & Form | Dimensions | Qty | Reorder Level | Status`
+8. **Attendance (`/attendance`)**: Check-In/Out station (`Operator PIN` pad backed by `/api/attendance/roster`, `QR Badge` scanner via `html5-qrcode` with insecure-LAN-HTTP manual fallback notice, `Supervisor` override), Present Operators grid, Shift History (`Shift A|B|Night`, default 5 + `View all/Show less`, columns `DATE | OPERATOR | CLOCK IN | CLOCK OUT | DURATION`), Employee Directory (with printable QR badge via `qrcode`) & Shift Management dialog.
+9. **Picture Gallery (`/gallery`)**: Upload images (`image/*`), client-side auto-resolution `WxH` badge, signed image URLs, machine filter, fullscreen lightbox, delete confirm.
+10. **Job History (`/job-history`)**: Search, status/date filters, RFC-4180 CSV export, server-side pagination (`Showing X–Y of N Jobs`), columns: `Job Name | Total Quantity | Job Start | Completion | Cycle Time | Operator | Shifts | Remarks | Actions`.
+11. **Production Log (`/production-log`)**: Grouped per-machine shift rows (`Machine ID | Date | Status | Active Part | Total | Cycle Time | Operator | Daily Target | Efficiency | H1-H8 Tracker`) + Machine Analytics panel (Recharts Shift Comparison BarChart, Hourly Breakdown ComposedChart, Operator Handoff Notes).
+12. **Reports (`/reports`)**: Date range picker, CSV export, Print/PDF, KPI tiles (Good/Scrap, Attainment, OEE with A/P/Q bars), Recharts charts (Machine Produced vs Target, Shift Comparative Analysis gated by permission, Daily Yield Trend), Machine Breakdown table, Operator Attendance table.
+13. **Messages (`/messages`) & Settings (`/settings`)**: Alerts list (priority filter, Acknowledge, Assign Technician, Dismiss) + Personnel Notes tab; Settings 32-row RBAC matrix, Admin Direct User Provisioning & Role/Shift editor, Factory Settings (Name, Timezone), JSON Backup Export.
+
+---
+
+## 8. IDEMPOTENT TWO-PASS SEED DATA (`apps/api/prisma/seed.ts`)
+
+Must run cleanly **twice consecutively** using `upsert`:
+- **Pass 1:**
+  - **32 `AccessPermission` rows** (matching Section 6 defaults) & `AppSetting` (`factoryName: "CNC Command Workshop"`, `timezone: "Asia/Kolkata"`).
+  - **3 `Shift`s:** `Shift A` (`06:00–14:00`, active), `Shift B` (`14:00–22:00`, active), `Night Shift` (`22:00–06:00`, active).
+  - **3 `Machine`s (initially `currentJobId: null`, `currentOperatorId: null`):**
+    - `CNC-01`: `"5-Axis Milling Center"`, label `"5-AXIS MILLING"`, model `"DMU 50"`, `mill`, `running`, `18000` RPM, `"500x450x400mm"`, `5` axes, `"Heidenhain iTNC 530"`, `"Bay A - Cell 1"`, `nextMaintenanceAt = now + 12h` (triggers Maintenance Alert immediately!).
+    - `CNC-02`: `"CNC Lathe"`, label `"TURNING CELL"`, model `"ST-30"`, `lathe`, `setup`, `4000` RPM, `"Ø300 x 600mm"`, `3` axes, `"Fanuc 0i-TF"`, `"Bay A - Cell 2"`, `errorCode = "E-404"`, `errorMessage = "Spindle overload"`, `faultAcknowledged = false`.
+    - `CNC-03`: `"Vertical Machining Center"`, label `"VMC HIGH-SPEED"`, model `"VF-2SS"`, `mill`, `idle`, `12000` RPM, `"762x406x508mm"`, `3` axes, `"Haas NGC"`, `"Bay B - Cell 1"`.
+  - **4 `Employee`s (PINs bcrypt-hashed):**
+    - `OP-4201` Marcus Webb (`Lead CNC Machinist`, `Shift A`, `Certified 5-Axis`, PIN `1234`, `on_site`)
+    - `OP-4202` Priya Nair (`Lathe Operator`, `Shift B`, `Certified Turning`, PIN `2345`, `absent`)
+    - `OP-4203` Rajesh Verma (`Maintenance Technician`, `Shift A`, `Certified Electrical/CNC`, PIN `3456`, `on_site`)
+    - `OP-4204` Vikram Singh (`CNC Operator`, `Night Shift`, `Certified Mill`, PIN `4567`, `absent`)
+  - **3 `User`s (password `Password@123`, `emailVerified: true`):**
+    - `admin@cnccommand.local` (`admin`)
+    - `lead@cnccommand.local` (`lead`)
+    - `operator@cnccommand.local` (`operator`, linked to `OP-4201`)
+  - **3 `Part`s:**
+    - `PRT-1001` `"Turbine Blade T-4"` (`DWG-T4-220`, `Rev C`, `Titanium Ti-6Al-4V`, cycle `12.5`, setup `90`, `±0.005 mm`, `Ra 0.8`, `Aerospace`)
+    - `PRT-1002` `"Charge Ring"` (`DWG-CR-118`, `Rev A`, `Aluminum 6061-T6`, cycle `4.2`, setup `45`, `±0.05 mm`, `Ra 1.6`, `Housing`)
+    - `PRT-1003` `"Hydraulic Manifold"` (`DWG-HM-007`, `Rev B`, `Stainless Steel 316`, cycle `22`, setup `120`, `±0.01 mm`, `Ra 0.4`, `Fluid Power`)
+  - **4 `Tool`s:** `T06` Face Mill - 50mm (carbide, `available`), `T11` Ball End Mill - 6mm (carbide, `available`), `T03` CNMG Insert Holder (indexable `boring_bar`, `worn`), `T08` Carbide Drill - 8.5mm (carbide, `available`).
+  - **3 `ToolType`s:** External Turning Tool (`ISO P`, qty `6`, low `2`, `active`, inserts TNMG 60° triangle & VNMG 35° diamond), Square Shoulder Mill (`ISO M`, qty `1`, low `2` → **LOW**, `maintenance`, insert APKT 1604 square), Threading Bar (`ISO K`, qty `4`, low `2`, `active`).
+  - **3 `Fastener`s:** `M6x20 SHCS` (Alloy Steel 12.9, qty `120`, low `20`, `fastener`), `M8 T-Slot Nut` (Hardened Steel, qty `3`, low `5`, `fastener` → **LOW**), `Coolant Filter 10µm` (qty `2`, low `5`, `misc` → **LOW**).
+  - **3 `Material`s:** `MAT-TI64` Titanium Ti-6Al-4V Bar (`12` kg, reorder `15` → **LOW**), `MAT-AL6061` Aluminum 6061-T6 Plate (`85` kg, reorder `20`), `MAT-SS316` Stainless Steel 316 Block (`42` kg, reorder `15`).
+  - **3 `GCodeFile`s (`01_Production_Mill`):** `T-4_MAIN_ROUGH.NC`, `CHARGE_RING_FINISH.NC`, `MANIFOLD_ROUGH_OP2.NC` containing genuine multi-line CNC geometry (`G90`, `G00`, `G01`, `G02`, `G03` with `X/Y/I/J` contours, pockets, and circular bosses) so the 2D Toolpath Canvas draws unmistakable part shapes immediately.
+  - **3 `Job`s:**
+    - `J-1001`: `PRT-1001`, qty `500`, completed `120`, scrap `3`, `in_progress`, `urgent`, `CNC-01`, `OP-4201`, `Shift A`, dailyTarget `60`, dailyCompleted `42`, tags `["Fixture","Inspect"]`, gcode `T-4_MAIN_ROUGH.NC`, tooling `T06` & `T11`.
+    - `J-1002`: `PRT-1002`, qty `300`, completed `0`, scrap `0`, `pending`, `medium`, `CNC-02`, `OP-4202`, `Shift B`, dailyTarget `50`, dailyCompleted `0`, tags `["Chucking"]`, gcode `CHARGE_RING_FINISH.NC`, tooling `T03`.
+    - `J-1003`: `PRT-1003`, qty `80`, completed `80`, scrap `1`, `completed`, `high`, `CNC-01`, `OP-4201`, `Shift A`, dailyTarget `20`, dailyCompleted `20`, tags `["Fixture","Inspect","Chucking"]`, gcode `MANIFOLD_ROUGH_OP2.NC`.
+  - **Logs, Attendance, Alerts & Notes:** 7 days of `ProductionLog`s (valid `hourBucket` `0..7` across Shift A & B), `AttendanceRecord`s, `AlertMessage`s (including `CNC-02` `E-404` fault), and `PersonnelNote`s.
+- **Pass 2 (resolve circular FKs):**
+  - Update `CNC-01`: `currentJobId = J-1001.id`, `currentOperatorId = OP-4201.id`, `status = 'running'`.
+  - Update `OP-4201.assignedMachineId = CNC-01.id`, `OP-4202.assignedMachineId = CNC-02.id`.
+
+---
+
+## 9. ANDROID (.APK), WINDOWS (.EXE) & DEPLOYMENT PACKAGING
+
+1. **Android via Capacitor (`apps/web`):**
+   - `apps/web/capacitor.config.ts`:
+     - `appId: 'com.cnccommand.app'`, `appName: 'CNC Command'`, `webDir: 'dist'`
+     - `plugins: { CapacitorHttp: { enabled: true } }`
+     - `android: { allowMixedContent: true }`
+     - `server: { androidScheme: 'https', cleartext: true }`
+   - `AndroidManifest.xml` permissions: `INTERNET`, `CAMERA`, and `android:usesCleartextTraffic="true"` (so factory LAN HTTP servers work).
+   - Build flow: `pnpm build:android:sync`, then `cd apps/web/android && ./gradlew assembleDebug` (signed debug APK for immediate phone/tablet testing) or `./gradlew assembleRelease` (requires user keystore for production release).
+
+2. **Windows Desktop via Electron (`apps/desktop`):**
+   - `src/main.ts` + `src/preload.ts`: `1440×900` dark window (`backgroundColor: '#151515'`, `minWidth: 1024`, `minHeight: 680`), `contextIsolation: true`, `nodeIntegration: false`, hidden menu bar (`Ctrl+Shift+I` DevTools shortcut), external links via `shell.openExternal`.
+   - Packaged load path: `app.isPackaged ? path.join(process.resourcesPath, 'web-dist', 'index.html') : 'http://localhost:5173'`.
+   - `electron-builder` config in `apps/desktop/package.json`:
+     - `extraResources: [{ "from": "../web/dist", "to": "web-dist" }]`
+     - Windows targets: `nsis` (`artifactName: "CNC-Command-Setup-${version}.exe"`) + `portable` (`artifactName: "CNC-Command-Portable-${version}.exe"`).
+     - Include a small Node script generating valid placeholder PNG/ICO icon assets so packaging never fails on missing icons.
+   - **Windows Packaging Note:** If `electron-builder` throws a symlink-privilege error on Windows during `winCodeSign` extraction, enable **Windows Developer Mode** (Settings → System → For developers) or run the terminal as **Administrator**.
+
+3. **Free Cloud Deployment (`DEPLOYMENT_AND_PACKAGING.md`):**
+   - **Database:** Neon PostgreSQL (`DATABASE_URL` pooled + `DIRECT_URL` direct + `DB_SSL=true`).
+   - **API:** Render Web Service (`Build: pnpm install && pnpm --filter @cnc/shared build && pnpm --filter @cnc/api db:generate`, `Start: pnpm --filter @cnc/api start`, `STORAGE_DRIVER=s3` with Cloudflare R2 or Supabase S3 so uploads survive restarts).
+   - **Web/PWA:** Vercel (`apps/web` with `vercel.json` SPA rewrite and `VITE_API_URL` pointing to Render).
+
+
+---
+
+## 10. SPEC v2.2 AUTHORITATIVE PATCHES (OVERRIDES SECTIONS 1–9 WHERE CONFLICTING)
+
+### A. Cross-Platform Scripts, Native Output & Shift Validation (Applies From Prompt 1)
+1. **Windows-Safe Vite Mode & Gradle Commands:**
+   - NEVER use POSIX inline env vars like `BUILD_TARGET=native vite build` in `package.json`.
+   - Use `"build:native": "vite build --mode native"` in `apps/web/package.json`. Inside `apps/web/vite.config.ts`, use `defineConfig(({ mode }) => { const isNative = mode === 'native'; ... })`.
+   - In docs, list `gradlew.bat assembleDebug` for Windows and `./gradlew assembleDebug` for macOS/Linux.
+2. **Separate Web & Native Build Directories:**
+   - In `apps/web/vite.config.ts`: `build: { outDir: isNative ? 'dist-native' : 'dist', emptyOutDir: true }`, `base: isNative ? './' : '/'`, and omit `VitePWA(...)` when `isNative` is true.
+   - Set `apps/web/capacitor.config.ts` `webDir: 'dist-native'`.
+   - Set `apps/desktop/package.json` `extraResources: [{ "from": "../web/dist-native", "to": "web-dist" }]`.
+3. **Shift-Window Tie-Break & Clock-Out Resolution:**
+   - When resolving the active shift for a timestamp:
+     1. First check **nominal shift windows** (`start <= t < end`, handling midnight wrap). A nominal match ALWAYS wins.
+     2. Only if NO shift's nominal window matches, apply the **30-minute early/late grace window**.
+   - **Clock-Out** MUST ALWAYS attach to the employee's active open `AttendanceRecord` (`clockOut: null`) directly—NEVER re-resolve a shift window on clock-out.
+4. **Shift Duration Validation:**
+   - Creating or updating a `Shift` MUST validate that its duration (handling overnight wrap) is `> 0` and `<= 480 minutes` (8 hours); otherwise return `400 INVALID_SHIFT_DURATION`. This guarantees `hourBucket` (`0..7`) always maps 1-to-1 to the shift.
+
+### B. Schema Additions, Seed Math & Test DB Guard (Applies From Prompt 2)
+5. **Idle / Standby Logging Without Nullable `jobId`:**
+   - Add `isSystem Boolean @default(false)` to both `Part` and `Job`.
+   - Seed a system Part (`PRT-SYS-IDLE`, `"Standby / Unassigned Machine Time"`, `isSystem: true`) and system Job (`J-IDLE`, `isSystem: true`, `status: 'in_progress'`).
+   - Timeline `STANDBY` / downtime rows on machines with no active production job attach to `J-IDLE`, keeping `ProductionLog.jobId` strictly non-null. Exclude `isSystem: true` records from `/jobs`, `/job-history`, and part-count totals while including their `downtimeMinutes` in OEE Availability.
+6. **24th Table — `ShiftHandoffNote`:**
+   - Add model `ShiftHandoffNote`: `id`, `machineId` (nullable FK → `Machine`), `shiftId` (FK → `Shift`), `shiftDate` (`"YYYY-MM-DD"`), `authorId` (FK → `User`), `authorName` (`String`), `employeeId` (nullable FK → `Employee`), `note` (`Text`), `createdAt`. Index on `[shiftDate, shiftId]`.
+   - Wired to `GET /api/production-logs/handoff-notes` and `POST /api/production-logs/handoff-note` under `shift_handoff_log` (Row #28).
+7. **Exact Seed Mathematical & Attendance Consistency:**
+   - Seeded `ProductionLog` rows MUST sum identically to the seeded `Job` counters so saving a Timeline row never causes numbers to jump:
+     - `J-1001`: all logs sum to `goodParts = 120`, `scrapParts = 3`, and today's `shiftDate` logs sum to `goodParts = 42`.
+     - `J-1002`: `0` logs (`completedQuantity = 0`, `scrapQuantity = 0`).
+     - `J-1003`: logs sum to `goodParts = 80`, `scrapParts = 1`.
+   - Employees seeded with `status: 'on_site'` (`OP-4201` Marcus Webb and `OP-4203` Rajesh Verma) MUST also have open `AttendanceRecord` rows (`clockOut: null`, `shiftId = Shift A`, `shiftDate = today`, `clockIn = today Shift A start`) so clock-out works immediately without returning `404`.
+8. **Test Database Reset Safety Guard:**
+   - Test setup (`apps/api/src/test/setup.ts`) MUST set BOTH `process.env.DATABASE_URL = process.env.TEST_DATABASE_URL` AND `process.env.DIRECT_URL = process.env.TEST_DATABASE_URL` before importing Prisma or running migrations.
+   - Any helper that truncates/resets tables MUST parse the connection URL's database name and **throw immediately** if it does NOT end with `_test`.
+
+### C. Auth, Kiosk Switching, SSE, Signed Media & RBAC Completions (Applies From Prompt 3)
+9. **Caller Permission Endpoint (`GET /api/auth/me`):**
+   - Authenticated endpoint (no admin permission required) returning `{ user, actingEmployee, permissions: Record<FeatureKey, boolean> }`. The frontend `can(featureKey)` reads strictly from this response.
+10. **Quick PIN Switch ("Acting Employee" for Shared Kiosk):**
+    - `POST /api/auth/acting-employee` (gated by `operator_pin_access`, rate-limited 5 failures / 15 min) accepts `{ employeeCode, pin }`, verifies `Employee.pinHash`, and returns a new Access JWT carrying `actingEmployeeId` + the resolved employee summary.
+    - `DELETE /api/auth/acting-employee` clears `actingEmployeeId` and returns an Access JWT falling back to `user.employeeId`.
+    - Operator machine-ownership checks on `POST /api/jobs/:id/(start|pause|resume|complete)` check `actingEmployeeId ?? user.employeeId`.
+11. **Multi-Tab Refresh Token Race Safety:**
+    - **Client (`apiClient.ts`):** Single-flight refresh mutex (`refreshPromise`) plus `BroadcastChannel('cnc-auth')` (with `storage` event fallback) so concurrent 401s or multiple open tabs share a single token refresh.
+    - **Server (`POST /api/auth/refresh`):** If a submitted token was already rotated within the last **10 seconds** (`revokedAt` within 10s), return `409 REFRESH_CONFLICT` WITHOUT revoking the family (client adopts the fresh token from storage/BroadcastChannel). Reuse **after** 10 seconds immediately revokes the entire `familyId` and returns `401 TOKEN_REUSE_DETECTED`.
+12. **SSE Heartbeat & Invalidation-Only Events:**
+    - Emit an SSE comment heartbeat `: heartbeat\n\n` every **20 seconds** so Render/proxy layers never drop idle connections.
+    - SSE payloads MUST be **invalidation-only** (`{ type: "job.updated" | "machine.updated" | "timeline.updated" | "alert.updated" | "attendance.updated" | "permissions.updated", id?: string }`) with ZERO entity data or PII; clients refetch through RBAC-gated REST endpoints.
+13. **Signed Image URL TTL & Query-Param Key Routing:**
+    - Set signed URL TTL to **3600 seconds (1 hour)** for both `local` and `s3`. Add an `<AuthImage>` wrapper on the frontend that triggers a single parent query refetch if `onError` fires on an expired URL.
+    - Serve local signed uploads via query param `GET /api/uploads/signed?key=<encodedKey>&exp=<ts>&sig=<hmac>` (avoiding `%2F` in URL path segments). Strictly reject keys containing `..`, backslashes, or leading `/`.
+14. **Completed RBAC Endpoint Mappings:**
+    - `GET /api/parts`, `GET /api/parts/:id` → `machine_monitor`
+    - `POST /api/parts`, `PATCH /api/parts/:id`, `POST /api/parts/:id/drawing` → allowed if caller has `new_job_creation` **OR** `job_scheduler`
+    - `DELETE /api/jobs/:id` (including Job History row delete) → `job_scheduler` (hide Delete button in `/job-history` when `!can('job_scheduler')`)
+    - `GET /api/production-logs/handoff-notes`, `POST /api/production-logs/handoff-note` → `shift_handoff_log`
+15. **Environment Variable Registry & Fail-Fast Boot (`apps/api/src/lib/env.ts`):**
+    - Validate all env vars at startup with Zod and document every key in `.env.example`:
+      `PORT` (default `4000`), `NODE_ENV`, `PUBLIC_API_URL`, `DATABASE_URL`, `DIRECT_URL`, `TEST_DATABASE_URL`, `DB_SSL`, `JWT_SECRET`, `UPLOAD_SIGNING_SECRET`, `CORS_ORIGINS`, `STORAGE_DRIVER` (`local|s3`), `S3_BUCKET`, `S3_REGION`, `S3_ENDPOINT`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`, `SMTP_FROM`, `ENABLE_TEST_ROUTES` (default `false`).
+    - When `NODE_ENV === 'production'`, refuse to boot if `JWT_SECRET` or `UPLOAD_SIGNING_SECRET` is missing or `< 32` characters, or if `STORAGE_DRIVER === 's3'` and any S3 credential is missing.
+
+### D. E2E Automation & Deployment Hardening (Applies to Prompts 4a, 5 & 6)
+16. **Playwright E2E Infrastructure:**
+    - `playwright.config.ts` MUST define a `webServer` array that starts `@cnc/api` (pointing both `DATABASE_URL` & `DIRECT_URL` to `TEST_DATABASE_URL` with `NODE_ENV=test ENABLE_TEST_ROUTES=true`) and `@cnc/web` preview server automatically.
+    - `e2e/global-setup.ts` runs schema push + double-safe reseed against `TEST_DATABASE_URL` (guarded by the `_test` DB name check) before every suite run.
+    - Expose `POST /api/test/reset-rate-limits` ONLY when `NODE_ENV === 'test' && ENABLE_TEST_ROUTES === 'true'` so Flow 4's 5-wrong-PIN lockout test resets cleanly on re-runs.
+    - Document `pnpm exec playwright install chromium` as a one-time setup step.
+17. **Deployment & Docker Existing-Volume Fixes (`DEPLOYMENT_AND_PACKAGING.md`):**
+    - **Render API:** Run `pnpm --filter @cnc/api exec prisma migrate deploy` (using `DIRECT_URL`) during build/release; runtime uses pooled `DATABASE_URL` with `pnpm --filter @cnc/api start`.
+    - **Vercel Web:** Root build command MUST build shared first: `pnpm --filter @cnc/shared build && pnpm --filter @cnc/web build`.
+    - **Docker Existing Volume:** Note that `docker/init-db.sql` runs only on fresh volumes; add a root script `pnpm db:ensure-test` (creates `cnc_command_test` if missing via `psql` or Node `pg`) so existing local Docker volumes never miss the test DB.
